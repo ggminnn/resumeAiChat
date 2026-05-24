@@ -23,6 +23,7 @@
 7. [Redis 키 구조](#7-redis-키-구조)
 8. [데이터 흐름 전체 요약](#8-데이터-흐름-전체-요약)
 9. [자주 묻는 것들](#9-자주-묻는-것들)
+10. [테스트 전략](#10-테스트-전략)
 
 ---
 
@@ -687,13 +688,17 @@ return StreamingResponse(
 ### `backend/services/searchService.py`
 
 ```python
-# 모듈 레벨 클라이언트 (재사용)
-redisClient  = redisLib.from_url(REDIS_URL, decode_responses=True)
-openaiClient = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+# Redis 클라이언트: from_url()은 실제 연결을 맺지 않으므로 모듈 레벨 초기화 OK
+redisClient = redisLib.from_url(REDIS_URL, decode_responses=True)
+
+# OpenAI 클라이언트: 최신 SDK는 api_key=None 이면 import 시점에 오류 발생
+# → lazy 초기화로 호출 시점에만 생성 (테스트 환경에서 import 오류 방지)
+def getOpenaiClient() -> OpenAI:
+    return OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
 
 # 동기 함수 1: OpenAI 임베딩 생성
 def _getEmbedding(query: str) -> list[float]:
-    response = openaiClient.embeddings.create(
+    response = getOpenaiClient().embeddings.create(
         model="text-embedding-3-small",
         input=query,
     )
@@ -957,3 +962,87 @@ pgvector의 `vector` 타입은 PostgreSQL 커스텀 타입입니다.
 asyncpg는 이 커스텀 타입을 기본 지원하지 않아 타입 코덱을 직접 등록해야 하고 버전마다 동작이 달라 불안정합니다.
 psycopg2 + pgvector 공식 Python 패키지의 `register_vector(conn)` 조합이 가장 안정적입니다.
 동기 함수를 `asyncio.to_thread()`로 래핑해 비동기 이벤트 루프 블로킹 문제를 해결합니다.
+
+---
+
+## 10. 테스트 전략
+
+파일: `backend/tests/`
+
+### 테스트 실행
+
+```bash
+cd backend
+export $(cat .env | grep -v '^#' | xargs) && .venv/bin/python -m pytest tests/ -v
+```
+
+### mock을 사용하는 이유
+
+테스트는 실제 OpenAI API, Gemini API, PostgreSQL, Redis 없이 실행되어야 합니다.
+`unittest.mock`으로 외부 의존성을 모두 대체해 CI 환경에서도 API 키나 서비스 기동 없이 단위 테스트가 가능합니다.
+
+| mock 대상 | 교체 방법 | 이유 |
+|-----------|----------|------|
+| `redisClient` | `patch.object(searchModule, "redisClient")` | Redis 서버 없이 캐시 동작 검증 |
+| `getOpenaiClient()` | `patch("services.searchService.getOpenaiClient", return_value=mockClient)` | OpenAI API 키 없이 임베딩 검증 |
+| `psycopg2.connect` | `patch("psycopg2.connect", return_value=mockConn)` | DB 연결 없이 SQL 파라미터 검증 |
+| `asyncio.to_thread` | `patch.object(asyncio, "to_thread", AsyncMock(...))` | 스레드 실행 없이 캐시 miss 흐름 검증 |
+| `_streamGemini` / `_streamOpenAI` | `patch(..., new=fakeAsyncGen)` | LLM API 없이 SSE 포맷·폴백 흐름 검증 |
+
+### test_search.py — pgvector 검색 + Redis 캐시
+
+```
+testSearchChunksReturnsContentAndSimilarity
+  mock psycopg2.connect → cursor.fetchall 반환값 설정
+  → _searchChunks 결과가 {content, similarity} dict 리스트인지 확인
+
+testSearchChunksTopKLimit
+  → SQL LIMIT 파라미터에 topK 값이 전달되는지 확인
+
+testCacheHitReturnsCachedData
+  mock redisClient.get → 캐시 JSON 반환
+  → asyncio.to_thread 미호출 확인 (DB·OpenAI API 스킵)
+
+testCacheMissCallsDbAndStoresResult
+  mock redisClient.get → None
+  mock asyncio.to_thread → [fakeEmbedding, fakeResults] 순차 반환
+  → redisClient.setex 호출 확인 (캐시 저장 검증)
+```
+
+### test_chat.py — SSE 스트리밍 + Gemini→OpenAI 폴백
+
+```
+testAllSseEventsHaveDataPrefix
+  mock _streamGemini → 토큰 2개 yield
+  → 모든 이벤트 "data: " 로 시작하는지 확인
+
+testSseTokenAndDoneEventFormat
+  → token 이벤트 JSON: {type: "token", content: "..."}
+  → 마지막 이벤트 JSON: {type: "done"}
+
+testGeminiFallbackToOpenai
+  mock _streamGemini → Exception 발생
+  mock _streamOpenAI → 토큰 yield
+  → info 이벤트에 "OpenAI로 전환" 포함
+  → OpenAI 토큰 이벤트 포함
+
+testGeminiFallbackSavesOpenaiResponse
+  → 폴백 응답이 sessionService.appendMessage("assistant", ...) 로 저장되는지 확인
+```
+
+### test_embed.py — 임베딩 차원 + 청크 분할 알고리즘
+
+```
+testEmbeddingVectorDimension
+  mock getOpenaiClient().embeddings.create → 1536차원 벡터 반환
+  → len(result) == 1536 확인
+
+testEmbeddingCallsCorrectModel
+  → API 호출 시 model="text-embedding-3-small" 전달 확인
+
+testChunkSplitProducesCorrectCount  1200자 → 3청크 (stride=400)
+testChunkSplitMaxSizeNotExceeded    각 청크 ≤ 500자
+testChunkSplitOverlapContent        인접 청크 100자 공유 확인
+testChunkSplitSkipsBlankChunks      공백 전용 청크 제외 확인
+testChunkSplitShortContent          500자 미만 → 청크 1개
+```

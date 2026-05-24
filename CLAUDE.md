@@ -28,6 +28,7 @@
 - **벡터 타입**: pgvector.psycopg2.register_vector + numpy array 사용
 - **f-string vector literal 금지**: `%s::vector` 파라미터 바인딩 사용
 - **blocking DB 작업**: asyncio.to_thread()로 래핑
+- **OpenAI lazy 초기화**: 모듈 로드 시 `OpenAI(...)` 직접 호출 금지 → `getOpenaiClient()` 함수로 호출 시점에 생성 (테스트 시 import 오류 방지)
 
 ## 서비스 포트
 | 서비스 | 포트 |
@@ -77,6 +78,37 @@ GET  /health                   # 헬스체크
 ## Redis 키 구조
 - `search:{md5(query)}` — 검색 결과 캐시 (TTL 1시간)
 - `session:{uuid}` — 대화 히스토리 (TTL 1시간, 메시지마다 갱신)
+
+## 테스트
+
+### 실행 방법
+
+```bash
+cd backend
+# 가상환경이 없으면 먼저 생성
+uv venv .venv && uv pip install -r ../requirements.txt --python .venv/bin/python
+
+# 환경 변수 로드 후 실행
+export $(cat .env | grep -v '^#' | xargs) && .venv/bin/python -m pytest tests/ -v
+```
+
+### 테스트 파일 구조
+
+```
+backend/tests/
+├── conftest.py      # sys.path에 backend/ 추가
+├── test_search.py   # pgvector 검색 결과, Redis 캐시 hit/miss
+├── test_chat.py     # SSE 스트리밍 형식, Gemini→OpenAI 폴백
+└── test_embed.py    # 임베딩 1536차원, 청크 분할 로직
+```
+
+| 파일 | 테스트 대상 | 주요 검증 |
+|------|------------|----------|
+| `test_search.py` | `searchService.py` | 캐시 hit 시 DB 미호출 / miss 시 Redis setex 호출 확인 |
+| `test_chat.py` | `chatService.py` | 모든 SSE 이벤트 `data: ` 접두어 / Gemini 실패 → OpenAI 폴백 |
+| `test_embed.py` | `_getEmbedding`, 청크 알고리즘 | 1536차원 반환 / 500자 단위·100자 overlap |
+
+모든 테스트는 `unittest.mock`으로 외부 의존성(OpenAI API, Gemini API, PostgreSQL, Redis)을 대체하여 실제 서비스 없이 실행됩니다.
 
 ## camelCase 규칙
 변수명·함수명 모두 camelCase 사용 (파일명 포함).

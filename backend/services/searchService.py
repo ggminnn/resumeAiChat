@@ -13,11 +13,14 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://postgres:postgres@lo
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
 
 redisClient = redisLib.from_url(REDIS_URL, decode_responses=True)
-openaiClient = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+
+
+def getOpenaiClient() -> OpenAI:
+    return OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
 
 
 def _getEmbedding(query: str) -> list[float]:
-    response = openaiClient.embeddings.create(
+    response = getOpenaiClient().embeddings.create(
         model="text-embedding-3-small",
         input=query,
     )
